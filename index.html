@@ -1,0 +1,398 @@
+<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>ボードゲーム AI対戦</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f3f4f6;color:#202938;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;padding:12px}.wrap{max-width:520px;margin:auto}.head{text-align:center}.head h1{margin:5px 0 8px;font-size:1.35rem;font-weight:750}.sub{color:#64748b;font-size:.85rem}.panel{background:#fff;border:1px solid #e5e7eb;border-radius:13px;padding:12px;margin:11px 0;box-shadow:0 1px 4px #00000008}.controls{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}.btn{border:1px solid #d6dce5;border-radius:9px;padding:10px 14px;background:#eef1f5;font-weight:700;color:#243244;cursor:pointer}.btn.active,.btn.primary{background:#2563eb;color:white;border-color:#2563eb}.btn:disabled{opacity:.45}.board{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:2px;background:#9aa5b1;padding:3px;border-radius:7px;aspect-ratio:1;width:100%;max-width:480px;margin:auto}.cell{background:#e9edf2;position:relative;border-radius:1px;display:flex;align-items:center;justify-content:center;min-width:0;min-height:0}.cell.dark{background:#cbd3dc}.cell.goal{background:#f7df75!important}.cell.target{background:#e9edf2!important}.cell.target:after{content:"";position:absolute;width:19%;height:19%;background:#22a45a;border-radius:50%;z-index:2}.piece{width:72%;height:72%;border-radius:50%;box-shadow:0 2px 3px #0003;border:2px solid #fff;display:flex;align-items:center;justify-content:center}.piece.A{background:#2875e5}.piece.B{background:#e34848}.piece.special{border:3px solid #f4c542}.piece.imm{opacity:.55}.piece.goal{box-shadow:0 0 0 3px #e5bc35}.piece.selected{outline:3px solid #36b66b;outline-offset:1px}.trapmark{width:36%;height:36%;background:#687789;border:2px solid #c6d0dc;border-radius:2px}.status{text-align:center;font-weight:750;min-height:1.6em;margin:3px 0 8px}.small{font-size:.83rem;color:#64748b}.history{max-height:180px;overflow:auto;font-size:.84rem}.history div{padding:5px;border-bottom:1px solid #eef1f4}.hide{display:none}.notice{color:#a16207;font-weight:700}.footer{text-align:center;color:#64748b;font-size:12px;padding:10px}@media(max-width:390px){body{padding:9px}.panel{padding:10px}.btn{padding:9px 11px}.board{gap:2px}}
+</style></head><body><div class="wrap"><header class="head"><h1>ボードゲーム AI対戦</h1><div class="sub">6×6 ・ 先に4駒をゴールさせると勝利</div></header><section class="panel"><div class="controls"><button id="sideA" class="btn active">青(A)でプレイ</button><button id="sideB" class="btn">赤(B)でプレイ</button><button id="reset" class="btn">リセット</button></div></section><section class="panel"><div id="status" class="status">準備完了</div><div id="board" class="board" aria-label="ゲーム盤"></div><p id="hint" class="small" style="text-align:center">自分の駒を選択してください。</p><div class="controls"><button id="trapMode" class="btn">トラップ設置</button><button id="cancel" class="btn">選択解除</button></div><div class="small" style="text-align:center;margin-top:8px" id="trapInfo"></div></section><section class="panel"><b>対局履歴</b><div id="history" class="history small"></div></section><div class="footer">AI思考時間最大約2秒・探索深度上限5（時間内に完了した深度を採用）｜単一HTML版</div></div>
+<script type="module">
+/**
+ * Shared game engine foundation (Phase 2)
+ * Board: 6x6, coordinates are 1-based externally.
+ * A: starts on row 6, advances toward row 1. B: starts on row 1, advances toward row 6.
+ * Includes adjacent moves and jump generation (normal, friendly-piece, and enhanced multi-piece jumps).
+ */
+const BOARD_SIZE = 6;
+const GOAL_COUNT_TO_WIN = 4;
+const STARTING_COLUMNS = [1, 2, 3, 4, 5, 6];
+const SPECIAL_COLUMNS = [2, 5];
+const DIRECTIONS = [-1, 0, 1].flatMap(dr => [-1, 0, 1].map(dc => [dr, dc])).filter(([dr, dc]) => dr !== 0 || dc !== 0);
+
+function createInitialState(firstPlayer = 'A') {
+  if (!['A', 'B'].includes(firstPlayer)) throw new Error('firstPlayer must be A or B');
+  const pieces = [];
+  for (const side of ['A', 'B']) {
+    const row = side === 'A' ? 6 : 1;
+    for (const col of STARTING_COLUMNS) pieces.push({ id: `${side}-${col}`, side, row, col, special: SPECIAL_COLUMNS.includes(col), goal: false, immobilizedTurns: 0 });
+  }
+  return { boardSize: BOARD_SIZE, pieces, traps: { A: null, B: null }, activePlayer: firstPlayer, turn: 1, status: 'playing', winner: null, outcome: null, history: [], revealedTrapSquares: [] };
+}
+function inBounds(row, col) { return row >= 1 && row <= BOARD_SIZE && col >= 1 && col <= BOARD_SIZE; }
+function getPieceAt(state, row, col) { return state.pieces.find(p => p.row === row && p.col === col) ?? null; }
+function getGoalRow(side) { if (side === 'A') return 1; if (side === 'B') return 6; throw new Error('side must be A or B'); }
+function countGoalPieces(state, side) { return state.pieces.filter(p => p.side === side && p.goal).length; }
+function updateGoalStatus(piece) { piece.goal = piece.row === getGoalRow(piece.side); return piece.goal; }
+
+/** Copy a state without recursively cloning immutable past-history records. */
+function cloneState(state) {
+  return { ...state, pieces: state.pieces.map(p => ({ ...p })), traps: { A: state.traps.A ? { ...state.traps.A } : null, B: state.traps.B ? { ...state.traps.B } : null }, history: state.history.slice(), revealedTrapSquares: (state.revealedTrapSquares ?? []).map(x => ({ ...x })) };
+}
+
+/** Internal occupancy index to avoid repeated linear piece scans. */
+function buildOccupancy(state) {
+  const occupancy = new Map();
+  for (const p of state.pieces) occupancy.set(`${p.row},${p.col}`, p);
+  return occupancy;
+}
+function getLegalMovesIndexed(state, piece, occupancy, goalCount = null) {
+  if (!piece || piece.goal || piece.immobilizedTurns > 0 || state.status !== 'playing') return [];
+  const at = (row, col) => occupancy.get(`${row},${col}`) ?? null;
+  const moves = [];
+  for (const [dr, dc] of DIRECTIONS) {
+    const row = piece.row + dr, col = piece.col + dc;
+    if (inBounds(row, col) && !at(row, col)) moves.push({ type: 'move', pieceId: piece.id, from: { row: piece.row, col: piece.col }, to: { row, col } });
+  }
+  if (piece.special) return moves;
+  const gc = goalCount ?? countGoalPieces(state, piece.side);
+  for (const [dr, dc] of DIRECTIONS) {
+    const overRow = piece.row + dr, overCol = piece.col + dc;
+    const landRow = piece.row + 2 * dr, landCol = piece.col + 2 * dc;
+    const jumped = at(overRow, overCol);
+    if (jumped && !jumped.special && inBounds(landRow, landCol) && !at(landRow, landCol)) {
+      if (jumped.side !== piece.side || gc >= 1) moves.push({ type: 'jump', jumpType: 'single', pieceId: piece.id, from: { row: piece.row, col: piece.col }, over: [{ row: overRow, col: overCol }], to: { row: landRow, col: landCol } });
+    }
+    if (gc >= 2) {
+      let r = overRow, c = overCol, run = [], blocked = false;
+      while (inBounds(r, c)) {
+        const p = at(r, c);
+        if (!p) break;
+        if (p.special) { blocked = true; break; }
+        run.push({ row: r, col: c }); r += dr; c += dc;
+      }
+      if (!blocked && run.length >= 2 && inBounds(r, c) && !at(r, c) && r !== getGoalRow(piece.side)) {
+        moves.push({ type: 'jump', jumpType: 'enhanced', pieceId: piece.id, from: { row: piece.row, col: piece.col }, over: run, to: { row: r, col: c } });
+      }
+    }
+  }
+  return moves;
+}
+/** Adjacent moves plus all jump types currently defined by the rules. */
+function getLegalMoves(state, pieceId) {
+  const piece = state.pieces.find(p => p.id === pieceId);
+  return getLegalMovesIndexed(state, piece, buildOccupancy(state));
+}
+function getLegalMovesForSide(state, side) {
+  const occupancy = buildOccupancy(state);
+  const goalCount = countGoalPieces(state, side);
+  return state.pieces.filter(p => p.side === side).flatMap(p => getLegalMovesIndexed(state, p, occupancy, goalCount));
+}
+/** Applies one adjacent move or jump and checks normal win. */
+function applyMove(state, move) {
+  if (state.status !== 'playing') throw new Error('Game is not active');
+  const piece = state.pieces.find(p => p.id === move.pieceId);
+  if (!piece) throw new Error('Piece not found');
+  if (piece.side !== state.activePlayer) throw new Error("Not this piece's turn");
+  const legal = getLegalMoves(state, piece.id);
+  if (!legal.some(m => m.type === move.type && m.to.row === move.to.row && m.to.col === move.to.col && (m.jumpType ?? null) === (move.jumpType ?? null))) throw new Error('Illegal move');
+  const next = cloneState(state), movingPiece = next.pieces.find(p => p.id === move.pieceId);
+  const from = { row: movingPiece.row, col: movingPiece.col };
+  movingPiece.row = move.to.row; movingPiece.col = move.to.col; updateGoalStatus(movingPiece);
+  // Only an opposing trap is triggered by landing. An overlapping friendly trap remains.
+  const opposingSide = movingPiece.side === 'A' ? 'B' : 'A';
+  const trap = next.traps[opposingSide];
+  let newlyImmobilized = false;
+  if (trap && trap.row === movingPiece.row && trap.col === movingPiece.col) {
+    movingPiece.immobilizedTurns = Math.max(movingPiece.immobilizedTurns, 1);
+    newlyImmobilized = true;
+    next.traps[opposingSide] = null;
+    const coord = { row: trap.row, col: trap.col };
+    if (!next.revealedTrapSquares.some(x => x.row === coord.row && x.col === coord.col)) next.revealedTrapSquares.push(coord);
+    next.history.push({ turn: state.turn, side: opposingSide, type: 'trap-triggered', trapOwner: opposingSide, at: coord, pieceId: movingPiece.id, immobilized: true });
+  }
+  if (countGoalPieces(next, movingPiece.side) >= GOAL_COUNT_TO_WIN) { next.status = 'finished'; next.winner = movingPiece.side; next.outcome = 'normal-win'; }
+  else { advanceTurnState(next, movingPiece.side, newlyImmobilized ? movingPiece.id : null); checkBlockedAdjudication(next); }
+  next.history.push({ turn: state.turn, side: movingPiece.side, type: move.type, jumpType: move.jumpType ?? null, pieceId: movingPiece.id, from, over: move.over ?? null, to: { row: movingPiece.row, col: movingPiece.col }, goal: movingPiece.goal, outcome: next.outcome });
+  return next;
+}
+const getBasicLegalMoves = getLegalMoves;
+const getBasicLegalMovesForSide = getLegalMovesForSide;
+const applyBasicMove = applyMove;
+function summarizeState(state) { return { activePlayer: state.activePlayer, status: state.status, winner: state.winner, goalPieces: { A: countGoalPieces(state, 'A'), B: countGoalPieces(state, 'B') }, pieceCount: { A: state.pieces.filter(p => p.side === 'A').length, B: state.pieces.filter(p => p.side === 'B').length }, turn: state.turn }; }
+
+/** Deploy one trap as a full turn. Traps may overlap opponent traps. */
+function deployTrap(state, side, row, col) {
+  if (state.status !== 'playing') throw new Error('Game is not active');
+  if (state.activePlayer !== side) throw new Error('Not this side\'s turn');
+  if (state.traps[side]) throw new Error('This side already has an untriggered trap');
+  if (row < 2 || row > 5 || !inBounds(row, col)) throw new Error('Trap must be placed on rows 2-5');
+  if (getPieceAt(state, row, col)) throw new Error('Trap square must be empty');
+  const next = cloneState(state);
+  next.traps[side] = { owner: side, row, col };
+  next.history.push({ turn: state.turn, side, type: 'trap-deployed', at: { row, col }, hidden: true });
+  advanceTurnState(next, side);
+  checkBlockedAdjudication(next);
+  return next;
+}
+
+/** Finish the side's turn; immobilization expires after that side has had its turn. */
+function advanceTurnState(state, sideJustActed, skipPieceId = null) {
+  for (const p of state.pieces) if (p.side === sideJustActed && p.immobilizedTurns > 0 && p.id !== skipPieceId) p.immobilizedTurns -= 1;
+  state.activePlayer = sideJustActed === 'A' ? 'B' : 'A';
+  state.turn += 1;
+}
+
+/** Trap placement is an action if at least one valid square is available. */
+function canDeployTrap(state, side) {
+  if (state.status !== 'playing' || state.traps[side]) return false;
+  for (let row = 2; row <= 5; row++) for (let col = 1; col <= 6; col++) if (!getPieceAt(state, row, col)) return true;
+  return false;
+}
+function hasAnyAction(state, side) { return getLegalMovesForSide(state, side).length > 0 || canDeployTrap(state, side); }
+
+/** Adjudication: goals first, then total forward progress of non-goal pieces. */
+function adjudicate(state) {
+  const goalsA = countGoalPieces(state, 'A'), goalsB = countGoalPieces(state, 'B');
+  if (goalsA !== goalsB) return { winner: goalsA > goalsB ? 'A' : 'B', outcome: 'adjudicated-win', reason: 'goal-count', values: { A: goalsA, B: goalsB } };
+  const progress = side => state.pieces.filter(p => p.side === side && !p.goal).reduce((sum, p) => sum + (side === 'A' ? 6 - p.row : p.row - 1), 0);
+  const progressA = progress('A'), progressB = progress('B');
+  if (progressA !== progressB) return { winner: progressA > progressB ? 'A' : 'B', outcome: 'adjudicated-win', reason: 'forward-progress', values: { A: progressA, B: progressB } };
+  return { winner: null, outcome: 'draw', reason: 'tie', values: { A: progressA, B: progressB } };
+}
+function checkBlockedAdjudication(state) {
+  if (state.status !== 'playing' || hasAnyAction(state, 'A') || hasAnyAction(state, 'B')) return;
+  const result = adjudicate(state);
+  state.status = 'finished'; state.winner = result.winner; state.outcome = result.outcome;
+  state.history.push({ turn: state.turn, type: 'adjudication', reason: result.reason, values: result.values, winner: result.winner });
+}
+
+/** Pass when the active side has no legal moves or trap deployment available. */
+function passTurn(state, side) {
+  if (state.status !== 'playing') throw new Error('Game is not active');
+  if (state.activePlayer !== side) throw new Error('Not this side\'s turn');
+  if (hasAnyAction(state, side)) throw new Error('Side has an available action');
+  const next = cloneState(state);
+  next.history.push({ turn: state.turn, side, type: 'pass' });
+  advanceTurnState(next, side);
+  checkBlockedAdjudication(next);
+  return next;
+}
+
+function getTrapStatus(state) {
+  return { A: state.traps.A ? { deployed: true } : { deployed: false }, B: state.traps.B ? { deployed: true } : { deployed: false }, revealed: structuredClone(state.revealedTrapSquares ?? []) };
+}
+
+// Deterministic 64-bit Zobrist hashing prototype for this game's state schema.
+// Includes active player, piece identity/side/special, position, goal and immobilization,
+// plus each side's trap state. History and turn number are intentionally excluded.
+const G={createInitialState,inBounds,getPieceAt,getGoalRow,countGoalPieces,updateGoalStatus,getLegalMoves,getLegalMovesForSide,applyMove,deployTrap,canDeployTrap,hasAnyAction,adjudicate,passTurn,getTrapStatus,summarizeState};
+const MASK=(1n<<64n)-1n;
+function splitmix(x){x=(x+0x9E3779B97F4A7C15n)&MASK;let z=x;z=((z^(z>>30n))*0xBF58476D1CE4E5B9n)&MASK;z=((z^(z>>27n))*0x94D049BB133111EBn)&MASK;return (z^(z>>31n))&MASK;}
+function featureHash(text){let h=0xcbf29ce484222325n;for(const ch of text){h^=BigInt(ch.codePointAt(0));h=(h*0x100000001b3n)&MASK;}return splitmix(h);}
+const xor=(a,b)=>a^b;
+function zobristHash(state){let h=0n;
+ h=xor(h,featureHash(`active:${state.activePlayer}`));
+ h=xor(h,featureHash(`status:${state.status}:${state.winner??''}:${state.outcome??''}`));
+ for(const p of state.pieces){
+  h=xor(h,featureHash(`piece:${p.id}:${p.side}:${p.special?1:0}:${p.row}:${p.col}:${p.goal?1:0}:${p.immobilizedTurns}`));
+ }
+ for(const side of ['A','B']){const t=state.traps?.[side];h=xor(h,featureHash(t?`trap:${side}:${t.row}:${t.col}`:`trap:${side}:none`));}
+ return h.toString(16).padStart(16,'0');
+}
+
+const WIN = 100000;
+const TT_MAX = 250000;
+const dirs = [-1,0,1].flatMap(dr=>[-1,0,1].map(dc=>[dr,dc])).filter(([dr,dc])=>dr||dc);
+
+function getActions(state, side=state.activePlayer) {
+  const moves = G.getLegalMovesForSide(state, side).map(move=>({kind:'move', move}));
+  if (G.canDeployTrap(state, side)) {
+    for (let row=2;row<=5;row++) for(let col=1;col<=6;col++) if(!G.getPieceAt(state,row,col)) moves.push({kind:'trap',side,row,col});
+  }
+  if (!moves.length) return [{kind:'pass',side}];
+  return moves;
+}
+function applyAction(state, action) {
+  if(action.kind==='move') return G.applyMove(state,action.move);
+  if(action.kind==='trap') return G.deployTrap(state,action.side,action.row,action.col);
+  if(action.kind==='pass') return G.passTurn(state,action.side);
+  throw new Error('Unknown action');
+}
+
+const goalCount = (s,side)=>G.countGoalPieces(s,side);
+function forward(p){return p.side==='A'?6-p.row:p.row-1;}
+function jumpCount(s,side){return G.getLegalMovesForSide(s,side).filter(m=>m.type==='jump').length;}
+function ordinaryMobility(s,side){return G.getLegalMovesForSide(s,side).filter(m=>m.type==='move').length;}
+function specialJumpBlockValue(s,side){
+  let value=0;
+  const specials=s.pieces.filter(p=>p.side===side&&p.special&&!p.goal&&p.immobilizedTurns===0);
+  const normalPieces=s.pieces.filter(p=>p.side===side&&!p.special&&!p.goal&&p.immobilizedTurns===0);
+  const enemyPieces=s.pieces.filter(p=>p.side!==side&&!p.special&&!p.goal&&p.immobilizedTurns===0);
+  // A special piece can deny a jump to an enemy piece when it occupies the
+  // intermediate square of a currently geometrically available jump.
+  for(const sp of specials) for(const opp of enemyPieces) for(const [dr,dc] of dirs){
+    const midR=opp.row+dr,midC=opp.col+dc,landR=opp.row+2*dr,landC=opp.col+2*dc;
+    if(midR===sp.row&&midC===sp.col&&G.inBounds(landR,landC)&&!G.getPieceAt(s,landR,landC)) value+=5;
+  }
+  // The special's own inability to jump is scored against a normal-piece
+  // hypothetical, using available empty landing squares over non-special pieces.
+  for(const sp of specials){
+    let denied=0;
+    for(const [dr,dc] of dirs){const r=sp.row+dr,c=sp.col+dc,lr=sp.row+2*dr,lc=sp.col+2*dc;
+      const over=G.getPieceAt(s,r,c);
+      if(over&&!over.special&&G.inBounds(lr,lc)&&!G.getPieceAt(s,lr,lc)&&(over.side!==side||goalCount(s,side)>=1))denied++;
+    }
+    value-=5*denied;
+  }
+  return value;
+}
+function hiddenTrapRisk(s,side,legalMoves){
+  const enemy=side==='A'?'B':'A'; if(!s.traps[enemy])return 0;
+  // Candidate landing squares are only public and legal. The risk estimate is
+  // weighted by forward urgency and by how many candidates a single trap could cover.
+  const candidates=[];
+  for(const p of s.pieces.filter(p=>p.side===side&&!p.goal&&p.immobilizedTurns===0&&!p.special)){
+    for(const m of legalMoves) if(m.pieceId===p.id&&m.to.row>=2&&m.to.row<=5){
+      const f=forward({...p,row:m.to.row});
+      candidates.push({piece:p.id,row:m.to.row,col:m.to.col,weight:1+Math.max(0,f)/6});
+    }
+  }
+  if(!candidates.length)return 0;
+  // A trap can only occupy one square. Spread risk across distinct candidate
+  // squares rather than penalizing every move destination independently.
+  const squareWeights=new Map();
+  for(const c of candidates){const k=`${c.row},${c.col}`;squareWeights.set(k,Math.max(squareWeights.get(k)||0,c.weight));}
+  const sorted=[...squareWeights.values()].sort((a,b)=>b-a);
+  const severity=sorted.length>=4?20:sorted.length>=2?10:5;
+  return Math.min(40,severity*(sorted.length>=2?1.5:1));
+}
+function evaluate(state, rootSide){
+  const other=rootSide==='A'?'B':'A';
+  if(state.status==='finished'){
+    if(state.winner===rootSide)return WIN;
+    if(state.winner===other)return -WIN;
+    return 0;
+  }
+  let score=1000*(goalCount(state,rootSide)-goalCount(state,other));
+  for(const p of state.pieces){if(p.goal)continue; score+=(p.side===rootSide?1:-1)*20*forward(p);
+  }
+  // Reuse one legal-move list per side for jump, mobility, and trap-risk evaluation.
+  const rootMoves=G.getLegalMovesForSide(state,rootSide), otherMoves=G.getLegalMovesForSide(state,other);
+  score+=5*(rootMoves.filter(m=>m.type==='jump').length-otherMoves.filter(m=>m.type==='jump').length);
+  // Special-piece blocking effects; virtual-jump opportunity count is conservatively approximated by the opponent's jump opportunities.
+  score+=specialJumpBlockValue(state,rootSide)-specialJumpBlockValue(state,other);
+  const imm=(st,side)=>st.pieces.filter(p=>p.side===side&&p.immobilizedTurns>0&&!p.goal).length;
+  score+=20*(imm(state,other)-imm(state,rootSide));
+  score+=2*(rootMoves.filter(m=>m.type==='move').length-otherMoves.filter(m=>m.type==='move').length);
+  score+=hiddenTrapRisk(state,other,otherMoves)-hiddenTrapRisk(state,rootSide,rootMoves);
+  return score;
+}
+
+function exactKey(state){
+  const pieces=[...state.pieces].sort((a,b)=>a.id.localeCompare(b.id)).map(p=>[p.id,p.side,p.special?1:0,p.row,p.col,p.goal?1:0,p.immobilizedTurns]);
+  const revealed=[...(state.revealedTrapSquares??[])].map(x=>[x.row,x.col]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+  return JSON.stringify([state.activePlayer,state.status,state.winner,state.outcome??null,state.traps,revealed,pieces]);
+}
+function ttKey(state,hashFn=zobristHash){return hashFn(state);}
+function findTT(bucket,fullKey){return bucket?.find(entry=>entry.fullKey===fullKey)||null;}
+function moveHistoryKey(a){
+  if(a.kind!=="move")return null;
+  const m=a.move;
+  return `${stateSideForMove(m)}:${m.pieceId}:${m.type}:${m.jumpType||""}:${m.to.row},${m.to.col}`;
+}
+function stateSideForMove(m){return m.side||m.player||"";}
+function orderActions(state,actions,prior,killers=[],history={}){
+  const side=state.activePlayer;
+  const scored=actions.map((a,i)=>{
+    const key=actionKey(a);
+    let score=prior&&key===prior?50000:0;
+    if(key===killers[0])score+=9000; else if(key===killers[1])score+=8000;
+    if(a.kind==='move')score+=(history[key]||0);
+    if(a.kind==='move'){
+      const p=state.pieces.find(x=>x.id===a.move.pieceId);
+      if(p){
+        const goalRow=G.getGoalRow(p.side);
+        if(a.move.to.row===goalRow) score+=10000;
+        const advance=p.side==='A'?p.row-a.move.to.row:a.move.to.row-p.row;
+        score+=advance*30;
+        if(a.move.type==='jump') score+=500+(a.move.jumpType==='enhanced'?150:0);
+        // Prefer moves that bring a piece closer to its goal without overvaluing lateral moves.
+        if(a.move.to.row!==p.row) score+=10;
+      }
+    } else if(a.kind==='trap') score-=20; // traps cost a turn; tactical value is assessed by search
+    else score-=100;
+    return {a,i,score};
+  });
+  return scored.sort((x,y)=>y.score-x.score||x.i-y.i).map(x=>x.a);
+}
+
+function actionKey(a){return a.kind==='move'?`m:${a.move.pieceId}:${a.move.type}:${a.move.jumpType||''}:${a.move.to.row},${a.move.to.col}`:a.kind==='trap'?`t:${a.side}:${a.row},${a.col}`:`p:${a.side}`;}
+function isTerminal(s){return s.status==='finished';}
+function terminalScore(s,root,ply){if(s.winner===root)return WIN-ply;if(s.winner)return -WIN+ply;return 0;}
+
+function splitMix64(seed){let x=BigInt.asUintN(64,BigInt(seed));return ()=>{x=BigInt.asUintN(64,x+0x9E3779B97F4A7C15n);let z=x;z=BigInt.asUintN(64,(z^(z>>30n))*0xBF58476D1CE4E5B9n);z=BigInt.asUintN(64,(z^(z>>27n))*0x94D049BB133111EBn);z=z^(z>>31n);return Number(z>>11n)/9007199254740992;};}
+function chooseAction(state, options={}){
+  const rng=splitMix64(options.seed??1);
+  const maxDepth=options.maxDepth??5, timeLimitMs=options.timeLimitMs??2000, randomTies=options.randomTies??true, tableLimit=options.tableLimit??TT_MAX, hashFn=options.hashFn??zobristHash, useTT=options.useTT??true;
+  const started=Date.now(), root=state.activePlayer, table=new Map(), killers=[], history=Object.create(null); let bestAction=null, completedDepth=0, nodes=0, prevBestKey=null, timedOut=false, ttHits=0, cutoffs=0, ttStores=0, ttReplacements=0, tableEntryCount=0;
+  const deadline=started+timeLimitMs;
+  function checkTime(){if(Date.now()>=deadline){timedOut=true;throw new Error('TIMEOUT');}}
+  function search(s,depth,alpha,beta,ply){
+    nodes++; if((nodes&255)===0)checkTime();
+    if(isTerminal(s))return terminalScore(s,root,ply);
+    if(depth===0)return evaluate(s,root);
+    const hash=ttKey(s,hashFn), fullKey=exactKey(s), bucket=useTT?table.get(hash):null, tt=useTT?findTT(bucket,fullKey):null; if(tt){ttHits++; if(tt.depth>=depth){if(tt.flag==='exact')return tt.value;if(tt.flag==='lower')alpha=Math.max(alpha,tt.value);else beta=Math.min(beta,tt.value);if(alpha>=beta)return tt.value;}}
+    const maximizing=s.activePlayer===root;let value=maximizing?-Infinity:Infinity; const origA=alpha,origB=beta;
+    let bestKey=null;
+    let actions=orderActions(s,getActions(s),tt?.bestKey,killers[ply]||[],history);
+    if(actions.length===0)actions=[{kind:'pass',side:s.activePlayer}];
+    for(const a of actions){checkTime();const child=applyAction(s,a);const v=search(child,depth-1,alpha,beta,ply+1);
+      if(maximizing){if(v>value){value=v;bestKey=actionKey(a);}alpha=Math.max(alpha,value);}else{if(v<value){value=v;bestKey=actionKey(a);}beta=Math.min(beta,value);}if(alpha>=beta){cutoffs++;
+        if(a.kind==='move'){
+          const k=actionKey(a); killers[ply]=killers[ply]||[];
+          if(k!==killers[ply][0]){killers[ply]=[k,killers[ply][0]].slice(0,2);}
+          history[k]=(history[k]||0)+depth*depth;
+          if(history[k]>1000000)for(const hk of Object.keys(history))history[hk]=Math.floor(history[hk]/2);
+        }
+        break;
+      }
+    }
+    const flag=value<=origA?'upper':value>=origB?'lower':'exact';
+    if(useTT&&(!tt||depth>=tt.depth)){
+      if(tableEntryCount>=tableLimit&&!tt){
+        let victimHash=null,victimEntry=null,victimRank=Infinity;
+        for(const [h,b] of table) for(const e of b){const rank=e.depth*3+(e.flag==='exact'?2:0);if(rank<victimRank){victimRank=rank;victimHash=h;victimEntry=e;}}
+        if(victimHash!==null){const vb=table.get(victimHash).filter(e=>e!==victimEntry);if(vb.length)table.set(victimHash,vb);else table.delete(victimHash);ttReplacements++;tableEntryCount--;}
+      }
+      const entry={fullKey,depth,value,flag,bestKey};const current=table.get(hash)||[];
+      const updated=current.filter(e=>e.fullKey!==fullKey);if(!tt)tableEntryCount++;updated.push(entry);table.set(hash,updated);ttStores++;}
+    return value;
+  }
+  const rootActions=getActions(state); if(rootActions.length===1&&rootActions[0].kind==='pass')return {action:rootActions[0],depth:0,nodes:0,elapsedMs:Date.now()-started,timedOut:false};
+  // Fallback legal action is always available if search times out before completing depth 1.
+  bestAction=rootActions[Math.floor(rng()*rootActions.length)];
+  for(let depth=1;depth<=maxDepth;depth++){
+    let bestVal=-Infinity, candidates=[];
+    try{
+      for(const a of orderActions(state,rootActions,prevBestKey,killers[0]||[],history)){checkTime();const val=search(applyAction(state,a),depth-1,-Infinity,Infinity,1);if(val>bestVal){bestVal=val;candidates=[a];}else if(val===bestVal)candidates.push(a);}
+      if(candidates.length)bestAction=randomTies?candidates[Math.floor(rng()*candidates.length)]:candidates[0];
+      completedDepth=depth;prevBestKey=actionKey(bestAction);
+    }catch(e){if(e.message!=='TIMEOUT')throw e;break;}
+  }
+  return {action:bestAction,depth:completedDepth,nodes,ttHits,cutoffs,ttStores,ttReplacements,tableSize:tableEntryCount,elapsedMs:Date.now()-started,timedOut};
+}
+
+
+const AI={chooseAction,applyAction};
+let human='A',state=G.createInitialState('A'),selected=null,targets=[],trapMode=false,thinking=false;
+const $=id=>document.getElementById(id);const board=$('board');
+function cellKey(r,c){return `${r},${c}`}
+function ownTrap(){return state.traps[human]}
+function render(){board.innerHTML='';targets=[];if(selected)targets=G.getLegalMoves(state,selected).map(m=>m.to);
+ for(let r=1;r<=6;r++)for(let c=1;c<=6;c++){const el=document.createElement('button');el.className='cell'+(((r+c)%2===0)?' dark':'');el.style.padding='0';el.setAttribute('aria-label',`${r}行${c}列`);const p=G.getPieceAt(state,r,c);if(r===G.getGoalRow('A')&&p?.goal)el.classList.add('goal');if(r===G.getGoalRow('B')&&p?.goal)el.classList.add('goal');if(p?.goal)el.classList.add('goal');
+ const target=targets.some(t=>t.row===r&&t.col===c);if(target)el.classList.add('target');
+ const trap=state.traps[human];const revealed=(state.revealedTrapSquares||[]).some(x=>x.row===r&&x.col===c);if((trap&&trap.row===r&&trap.col===c)||revealed)el.classList.add('trap');
+ if(p){const piece=document.createElement('div');piece.className='piece '+p.side+(p.special?' special':'')+(p.immobilizedTurns?' imm':'')+(p.goal?' goal':'')+(p.id===selected?' selected':'');el.append(piece)}else if((trap&&trap.row===r&&trap.col===c)||revealed){const mark=document.createElement('div');mark.className='trapmark';el.append(mark)}
+ el.onclick=()=>clickCell(r,c);board.append(el)}
+ $('status').textContent=state.status==='finished'? (state.winner?`${state.winner===human?'あなた':'AI'}の勝利${state.outcome==='adjudicated-win'?'（判定）':''}`:'引き分け') : thinking?'AIが考えています…':state.activePlayer===human?'あなたの番':'AIの番';$('hint').textContent=trapMode?'空きマス（2〜5行）を選んでトラップを設置してください。':selected?'移動先の緑マスを選んでください。':'自分の駒を選択してください。';$('trapInfo').textContent=`あなたのトラップ: ${state.traps[human]?'設置済み':'未設置'} / AIのトラップ: ${state.traps[human==='A'?'B':'A']?'設置済み（位置は非公開）':'未設置'}`;
+ $('trapMode').disabled=thinking||state.status!=='playing'||state.activePlayer!==human||!!state.traps[human];$('cancel').disabled=thinking;$('history').innerHTML=state.history.slice().reverse().map(h=>{let s=h.side==='A'?'青(A)':h.side==='B'?'赤(B)':'';if(h.type==='move')return `<div>${s}: ${h.from.row},${h.from.col} → ${h.to.row},${h.to.col}${h.jumpType==='enhanced'?' (強化ジャンプ)':h.jumpType==='single'?' (ジャンプ)':''}</div>`;if(h.type==='trap-deployed')return `<div>${s}: トラップ設置</div>`;if(h.type==='trap-triggered')return `<div>${s}: トラップ発動</div>`;if(h.type==='pass')return `<div>${s}: パス</div>`;if(h.type==='adjudication')return `<div>判定終了</div>`;return ''}).join('');}
+function clickCell(r,c){if(thinking||state.status!=='playing'||state.activePlayer!==human)return;const p=G.getPieceAt(state,r,c);if(trapMode){if(r<2||r>5||p){return}try{state=G.deployTrap(state,human,r,c);trapMode=false;selected=null;render();maybeAI()}catch(e){$('hint').textContent=e.message}return}if(selected&&targets.some(t=>t.row===r&&t.col===c)){const moves=G.getLegalMoves(state,selected).filter(m=>m.to.row===r&&m.to.col===c);if(moves.length){state=G.applyMove(state,moves[0]);selected=null;render();maybeAI();return}}if(p&&p.side===human&&!p.goal&&!p.immobilizedTurns){selected=p.id;render()}else{selected=null;render()}}
+function maybeAI(){if(state.status!=='playing'||state.activePlayer===human)return;thinking=true;render();setTimeout(()=>{try{const result=AI.chooseAction(state,{maxDepth:5,timeLimitMs:2000,randomTies:true});state=AI.applyAction(state,result.action);thinking=false;render();if(state.status==='playing'&&state.activePlayer!==human)maybeAI()}catch(e){thinking=false;$('hint').textContent='AI処理エラー: '+e.message;render()}},80)}
+$('sideA').onclick=()=>start('A');$('sideB').onclick=()=>start('B');$('reset').onclick=()=>start(human);$('trapMode').onclick=()=>{trapMode=true;selected=null;render()};$('cancel').onclick=()=>{trapMode=false;selected=null;render()};function start(side){human=side;state=G.createInitialState(side==='A'?'A':'B');selected=null;trapMode=false;thinking=false;$('sideA').classList.toggle('active',side==='A');$('sideB').classList.toggle('active',side==='B');render();maybeAI()}render();
+
+</script></body></html>
