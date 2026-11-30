@@ -47,10 +47,11 @@ function getLegalMovesIndexed(state, piece, occupancy, goalCount = null) {
   for (const [dr, dc] of DIRECTIONS) {
     const row = piece.row + dr, col = piece.col + dc;
     if (!inBounds(row, col) || at(row, col)) continue;
-    // A tall special piece blocks sideways movement of a normal piece
-    // standing immediately above/below it in the same column.
-    const sideBlocked = !piece.special && dr === 0 && dc !== 0 && state.pieces.some(sp =>
-      sp.special && sp.col === piece.col && Math.abs(sp.row - piece.row) === 1
+    // A tall special piece blocks diagonal movement into its left/right
+    // adjacent squares when a normal piece is vertically adjacent to it.
+    // It does NOT block horizontal moves on the normal piece's own row.
+    const sideBlocked = !piece.special && dr !== 0 && dc !== 0 && state.pieces.some(sp =>
+      sp.special && sp.col === piece.col && sp.row === piece.row + dr
     );
     if (!sideBlocked) moves.push({ type: 'move', pieceId: piece.id, from: { row: piece.row, col: piece.col }, to: { row, col } });
   }
