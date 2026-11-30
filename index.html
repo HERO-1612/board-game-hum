@@ -85,7 +85,7 @@ function getLegalMovesIndexed(state, piece, occupancy, goalCount = null) {
         if (p.special && !(dr !== 0 && dc !== 0 && p.row === getGoalRow(p.side))) { blocked = true; break; }
         run.push({ row: r, col: c }); r += dr; c += dc;
       }
-      if (!blocked && run.length >= 2 && inBounds(r, c) && !at(r, c) && r !== getGoalRow(piece.side)) {
+      if (!blocked && run.length >= 2 && inBounds(r, c) && !at(r, c)) {
         moves.push({ type: 'jump', jumpType: 'enhanced', pieceId: piece.id, from: { row: piece.row, col: piece.col }, over: run, to: { row: r, col: c } });
       }
     }
